@@ -6,19 +6,24 @@ module_param(d847_l2_download, bool, 0600);
 static bool d847_l2_tuple;
 module_param(d847_l2_tuple, bool, 0600);
 
-static void d847_l2_ack(struct zx_pp_offload *o, const struct tcphdr *tcp)
+static bool d847_l2_ack(struct zx_pp_offload *o, const struct tcphdr *tcp)
 {
 	u32 pair = ((u32)ntohs(tcp->dest) << 16) | ntohs(tcp->source);
 	int i;
 
 	if (!tcp->dest || !tcp->source)
-		return;
+		return false;
 	for (i = 0; i < ARRAY_SIZE(o->l2_ports); i++) {
 		u32 old = READ_ONCE(o->l2_ports[i]);
 
-		if (old == pair || (!old && !cmpxchg(&o->l2_ports[i], 0, pair)))
-			return;
+		if (!old)
+			old = cmpxchg(&o->l2_ports[i], 0, pair);
+		if (!old || old == pair)
+			return i < READ_ONCE(o->l2_count);
 	}
+	if (READ_ONCE(o->l2_count) == ARRAY_SIZE(o->l2_ports))
+		WRITE_ONCE(o->l2_pressure, true);
+	return false;
 }
 
 static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int port)
@@ -76,9 +81,14 @@ static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int p
 		rcu_read_unlock();
 		return false;
 	}
-	if (state < 1 || skb->skb_iif != o->l2_iif ||
-	    ip->saddr != o->l2_src || ip->daddr != o->l2_dst ||
-	    !ether_addr_equal(o->l2_mac, skb->data) ||
+	if (state < 1 || skb->skb_iif != o->l2_iif)
+		return false;
+	if (ip->saddr != o->l2_src || ip->daddr != o->l2_dst) {
+		if (state == 2 && !o->l2_down && port == o->l2_lan && skb->len >= 512)
+			atomic_add(skb->len, &o->l2_other);
+		return false;
+	}
+	if (!ether_addr_equal(o->l2_mac, skb->data) ||
 	    !ether_addr_equal(o->l2_mac + ETH_ALEN, skb->data + ETH_ALEN))
 		return false;
 	if (port != o->l2_lan) {
@@ -95,14 +105,18 @@ static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int p
 	}
 	if (o->l2_down) {
 		if (skb->len < 512) {
-			d847_l2_ack(o, tcp);
-			WRITE_ONCE(o->l2_used, jiffies);
-		} else
-			atomic_inc(&o->l2_data);
+			/* Only an installed tuple may keep the download table alive. */
+			if (!o->l2_tuple || d847_l2_ack(o, tcp))
+				WRITE_ONCE(o->l2_used, jiffies);
+		} else {
+			atomic_add(skb->len, &o->l2_reverse);
+		}
 		return false;
 	}
-	if (skb->len < 512)
+	if (skb->len < 512) {
+		atomic_inc(&o->l2_reverse);
 		return false;
+	}
 	if (READ_ONCE(g->idm_tx_inflight) >= ZX_IDM_TX_RING_DEPTH - 64)
 		return false;
 	WRITE_ONCE(o->l2_used, jiffies);
@@ -192,7 +206,8 @@ static void d847_l2_extend(struct zx_pp_offload *o)
 
 		if (!pair || d847_l2_hash(o, true, pair, &o->l2_hash[o->l2_count]))
 			break;
-		o->l2_count++;
+		o->l2_active[o->l2_count] = jiffies;
+		WRITE_ONCE(o->l2_count, o->l2_count + 1);
 	}
 }
 
@@ -200,7 +215,9 @@ static int d847_l2_install(struct zx_pp_offload *o, struct net_device *ap)
 {
 	struct zx_eth *g = o->eth;
 	struct zx_pp_flow_entry *e;
-	bool down = atomic_read(&o->l2_data) < 16;
+	u32 data = atomic_read(&o->l2_data);
+	bool down = data < 16 || (READ_ONCE(d847_l2_download) &&
+			READ_ONCE(idm_wifi) && atomic_read(&o->l2_seen) >= 2U * data);
 	u16 hash;
 	int ret;
 
@@ -228,7 +245,8 @@ static int d847_l2_install(struct zx_pp_offload *o, struct net_device *ap)
 	}
 	if (down) {
 		o->l2_hash[0] = hash;
-		o->l2_count = 1;
+		o->l2_active[0] = jiffies;
+		WRITE_ONCE(o->l2_count, 1);
 		d847_l2_extend(o);
 	}
 	e->cookie = (unsigned long)&o->l2_work;
@@ -257,11 +275,97 @@ static int d847_l2_install(struct zx_pp_offload *o, struct net_device *ap)
 	o->l2_tx = zx_pp_rd(g, 0x20070);
 	o->l2_sent = atomic64_read(down ? &g->idm_rx_pkts : &g->idm_tx_pkts);
 	o->l2_drop = zx_pp_rd(g, 0x14064);
+	atomic_set(&o->l2_reverse, 0);
+	atomic_set(&o->l2_other, 0);
+	o->l2_other_votes = 0;
+	o->l2_votes = 0;
+	WRITE_ONCE(o->l2_pressure, false);
 	atomic_set_release(&o->l2_armed, 2);
 	return 0;
 fail:
 	kfree(e);
 	return ret;
+}
+
+/* Quiesce ACK learning before moving the last installed tuple into a hole. */
+static void d847_l2_reclaim(struct zx_pp_offload *o, struct zx_pp_flow_entry *e)
+{
+	u32 zero[18] = {}, sta[2];
+	int i, last = o->l2_count - 1;
+	u16 h;
+
+	if (!o->l2_tuple || o->l2_count != ARRAY_SIZE(o->l2_ports) ||
+	    !READ_ONCE(o->l2_pressure))
+		return;
+	WRITE_ONCE(o->l2_pressure, false);
+	for (i = 0; i <= last; i++)
+		if (time_after_eq(jiffies, o->l2_active[i] + HZ))
+			break;
+	if (i > last || atomic_cmpxchg(&o->l2_armed, 2, -1) != 2)
+		return;
+	synchronize_net();
+	h = o->l2_hash[i];
+	if (zx_pp_cla_write_hash(o->eth, h, zero)) {
+		o->l2_clear_err++;
+		goto resume;
+	}
+	if (!zx_pp_cla_read(o->eth, 28, h + 1, sta, 2)) {
+		e->total_bytes += sta[0];
+		o->hw_bytes_total += sta[0];
+	} else {
+		o->l2_read_err++;
+	}
+	/* Quarantine the address if any auxiliary RAM could not be cleared. */
+	if (zx_pp_cla_write(o->eth, 28, h + 1, zero, 2) ||
+	    zx_pp_cla_write(o->eth, 29, h, zero, 1) ||
+	    zx_pp_cla_write(o->eth, 30, h, zero, 1))
+		o->l2_clear_err++;
+	else
+		clear_bit(h, o->hash_used);
+	o->l2_ports[i] = o->l2_ports[last];
+	o->l2_hash[i] = o->l2_hash[last];
+	o->l2_active[i] = o->l2_active[last];
+	o->l2_ports[last] = 0;
+	o->l2_count = last;
+	if (!i) {
+		e->hash_addr = o->l2_hash[0];
+		e->stat_idx = e->hash_addr + 1;
+	}
+	o->l2_reclaimed++;
+resume:
+	atomic_set_release(&o->l2_armed, 2);
+}
+
+static bool d847_l2_relearn(struct zx_pp_offload *o, u64 bytes, bool valid)
+{
+	u32 reverse = atomic_xchg(&o->l2_reverse, 0);
+	bool prefer;
+
+	if (!o->l2_down) {
+		u32 other = atomic_xchg(&o->l2_other, 0);
+
+		if (!valid || bytes >= 128 * 1024 || other < 1024 * 1024)
+			o->l2_other_votes = 0;
+		else if (++o->l2_other_votes >= 2) {
+			o->l2_yields++;
+			return true;
+		}
+	}
+
+	/* Download ACKs are only a hint. Require sustained, clear dominance. */
+	if (o->l2_down)
+		prefer = reverse >= 64 * 512 && reverse > 2 * bytes;
+	else
+		prefer = READ_ONCE(d847_l2_download) && READ_ONCE(idm_wifi) &&
+			 reverse >= 64 && (u64)reverse * 512 > 2 * bytes;
+	if (!valid || !prefer) {
+		o->l2_votes = 0;
+		return false;
+	}
+	if (++o->l2_votes < 2)
+		return false;
+	o->l2_switches++;
+	return true;
 }
 
 static void d847_l2_tick(struct work_struct *work)
@@ -297,8 +401,7 @@ static void d847_l2_tick(struct work_struct *work)
 		if (o->l2_down) {
 			u64 rx = atomic64_read(&g->idm_rx_pkts) - o->l2_sent;
 
-			ready = ready && READ_ONCE(d847_l2_download) &&
-				READ_ONCE(idm_wifi) && atomic_read(&o->l2_data) < 64;
+			ready = ready && READ_ONCE(d847_l2_download) && READ_ONCE(idm_wifi);
 			bad = state == -2 || tx > rx + 1024ULL ||
 			      atomic64_read(&g->idm_rx_drops) + atomic64_read(&g->idm_rx_unmapped) != o->l2_rx_errors;
 		} else {
@@ -319,6 +422,8 @@ static void d847_l2_tick(struct work_struct *work)
 			if (bad)
 				delay = 5 * HZ;
 		} else {
+			u64 bytes = 0;
+			bool valid = true;
 			u32 sta[2];
 			int i;
 
@@ -327,11 +432,23 @@ static void d847_l2_tick(struct work_struct *work)
 			for (i = 0; i < (o->l2_down ? o->l2_count : 1); i++) {
 				u16 idx = i ? o->l2_hash[i] + 1 : e->stat_idx;
 
-				if (zx_pp_cla_read(g, 28, idx, sta, 2))
+				if (zx_pp_cla_read(g, 28, idx, sta, 2)) {
+					o->l2_read_err++;
+					valid = false;
 					continue;
-				e->total_bytes += sta[0];
-				o->hw_bytes_total += sta[0];
-				e->last_used = READ_ONCE(o->l2_used);
+				}
+				bytes += sta[0];
+				if (o->l2_tuple && sta[0])
+					o->l2_active[i] = jiffies;
+			}
+			e->total_bytes += bytes;
+			o->hw_bytes_total += bytes;
+			e->last_used = READ_ONCE(o->l2_used);
+			if (d847_l2_relearn(o, bytes, valid)) {
+				zx_pp_flow_remove_locked(o, e);
+				delay = msecs_to_jiffies(50);
+			} else if (valid && o->l2_down) {
+				d847_l2_reclaim(o, e);
 			}
 		}
 	}

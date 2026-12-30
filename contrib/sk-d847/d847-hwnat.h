@@ -223,10 +223,15 @@ struct zx_pp_offload {
 	atomic_t l2_armed;
 	atomic_t l2_seen;
 	atomic_t l2_data;
+	atomic_t l2_reverse, l2_other;
+	u8 l2_votes, l2_other_votes;
+	bool l2_pressure;
+	u32 l2_reclaimed, l2_switches, l2_yields, l2_read_err, l2_clear_err;
 	bool l2_down;
 	u64 l2_rx_errors;
 	u32 l2_ports[16];
 	u16 l2_hash[16];
+	unsigned long l2_active[16];
 	u8 l2_count;
 	int l2_slot;
 	bool l2_tuple;
@@ -2147,6 +2152,11 @@ static int zx_pp_offload_debugfs_show(struct seq_file *m, void *v)
 
 	mutex_lock(&offload->lock);
 	dn_drop = zx_pp_rd(eth, 0x0c298U);
+#ifdef D847_L2_PROBE
+	seq_printf(m, "bridge_rules: slots=%u switches=%u yields=%u reclaimed=%u read_err=%u clear_err=%u\n",
+		   offload->l2_count, offload->l2_switches, offload->l2_yields,
+		   offload->l2_reclaimed, offload->l2_read_err, offload->l2_clear_err);
+#endif
 #ifdef D847_IDM
 	seq_printf(m, "up=%d tx=%lld tx_bytes=%lld tx_drop=%lld pending=%u ",
 		   atomic_read(&offload->up_wifi_flows), atomic64_read(&eth->idm_tx_pkts),
