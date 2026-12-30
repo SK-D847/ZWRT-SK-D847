@@ -1,0 +1,52 @@
+#!/bin/sh
+# Read-only two-second samples for the SK-D847 bridge.
+set -eu
+count=${1:-30}
+case "$count" in ''|*[!0-9]*) exit 2;; esac
+[ "$(cat /tmp/sysinfo/board_name)" = skyworth,sk-d847 ]
+[ "$(uci -q get network.lan.d847_mode)" = bridge ]
+[ "$(cat /sys/devices/system/cpu/online)" = 0-1 ]
+pp=/sys/kernel/debug/zx279131-pp/offload
+[ -r "$pp" ] && [ -d /sys/class/net/phy1-ap0 ] || exit 1
+irq=$(awk '$NF=="zx279131-idm" {sub(/:$/, "", $1);print $1}' /proc/interrupts)
+case "$irq" in ''|*[!0-9]*) exit 1;; esac
+dir=/proc/irq/$irq
+awk '/mt7915e|zx279131-eth|zx279131-idm/ {sub(/:$/, "", $1);print $1,$NF}' /proc/interrupts |
+while read -r n name; do
+	echo "$name CPU mask $(cat "/proc/irq/$n/effective_affinity")" >&2
+done
+for p in /proc/[0-9]*; do
+	case "$(cat "$p/comm" 2>/dev/null)" in
+		mt76-tx*) grep Cpus_allowed_list "$p/status" >&2 || true ;;
+	esac
+done
+echo "IDM affinity mask $(cat "$dir/effective_affinity")" >&2
+{
+	while :; do
+		awk '/^cpu/ {print $1,$2+$3+$4+$5+$6+$7+$8+$9,$5}' /proc/stat
+		awk '$1=="phy1-ap0:" {print "wifi",$2,$10}' /proc/net/dev
+		awk '/^flows_active:/ {print "hw",$NF}
+		     /^trace:/ {split($3,a,"=");print "drop",a[2]}' "$pp"
+		cat /proc/uptime
+		[ "$count" -gt 0 ] || break
+		count=$((count-1))
+		sleep 2
+	done
+} | awk '
+BEGIN {print "uptime up_Mbps down_Mbps busy_pct cpu0_pct cpu1_pct hw_Mbps qmg_drop_delta"}
+/^cpu/ {
+	d=$2-t[$1]
+	if (d>0) c[$1]=100*(1-($3-id[$1])/d)
+	t[$1]=$2; id[$1]=$3
+}
+/^wifi/ {u=$2; v=$3}
+/^hw/ {h=$2}
+/^drop/ {q=$2}
+/^[0-9]/ {
+	if (a && $1>a && u>=x && v>=y && h>=b && q>=r) {
+		k=8/1e6/($1-a)
+		printf "%.2f %.1f %.1f %.1f %.1f %.1f %.1f %d\n",$1,(u-x)*k,(v-y)*k,c["cpu"],c["cpu0"],c["cpu1"],(h-b)*k,q-r
+		fflush()
+	}
+	a=$1; x=u; y=v; b=h; r=q
+}'
