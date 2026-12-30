@@ -1,0 +1,71 @@
+--- a/etc/init.d/zx279131-smp
++++ b/etc/init.d/zx279131-smp
+@@ -2,6 +2,17 @@
+ # SPDX-License-Identifier: GPL-2.0-only
+ 
+ START=99
++extra_command "bridge_profile" "Apply the SK-D847 bridge CPU profile when selected"
++
++bridge_profile() {
++	[ "$(cat /tmp/sysinfo/board_name)" = skyworth,sk-d847 ] &&
++	[ "$(cat /sys/devices/system/cpu/online)" = 0-1 ] &&
++	[ "$(uci -q get network.lan.d847_mode)" = bridge ] || return 1
++	case "$(uci -q get network.lan.d847_cpu_profile)" in
++		""|split) apply_smp_tuning split ;;
++		*) return 1 ;;
++	esac
++}
+ 
+ pin_irq_affinity() {
+ 	local pattern="$1"
+@@ -16,11 +27,13 @@
+ apply_smp_tuning() {
+ 	local rxq f p
+ 
+-	# Bridged Wi-Fi traffic shares the Ethernet RX budget if both IRQs use CPU0.
+ 	pin_irq_affinity "zx279131-eth" "1"
+ 	pin_irq_affinity "zx279131-pp" "1"
+ 	pin_irq_affinity "zx279131-pon" "1"
+-	if [ "$(cat /tmp/sysinfo/board_name)" = skyworth,sk-d847 ] &&
++	if [ "$1" = split ]; then
++		pin_irq_affinity "mt7915e" "1"
++		pin_irq_affinity "zx279131-idm" "2"
++	elif [ "$(cat /tmp/sysinfo/board_name)" = skyworth,sk-d847 ] &&
+ 	   [ "$(uci -q get network.lan.d847_mode)" = bridge ] &&
+ 	   [ "$(cat /sys/devices/system/cpu/online)" = 0-1 ]; then
+ 		pin_irq_affinity "mt7915e" "2"
+@@ -51,10 +64,11 @@
+ 			esac
+ 		done
+ 	fi
++	return 0
+ }
+ 
+ start() {
+-	apply_smp_tuning
++	bridge_profile || apply_smp_tuning
+ }
+ 
+ boot() {
+--- a/etc/init.d/packet_steering
++++ b/etc/init.d/packet_steering
+@@ -14,6 +14,9 @@
+ }
+ 
+ reload_service() {
++	if [ -x /etc/init.d/zx279131-smp ] && /etc/init.d/zx279131-smp bridge_profile; then
++		return 0
++	fi
+ 	packet_steering="$(uci -q get "network.@globals[0].packet_steering")"
+ 	steering_flows="$(uci -q get "network.@globals[0].steering_flows")"
+ 	[ "${steering_flows:-0}" -gt 0 ] && opts="-l $steering_flows"
+--- a/etc/hotplug.d/net/20-zx279131-smp
++++ b/etc/hotplug.d/net/20-zx279131-smp
+@@ -10,4 +10,7 @@
+ 	[ -w "$rxq/rps_flow_cnt" ] && echo 0 > "$rxq/rps_flow_cnt" 2>/dev/null
+ done
+ 
++case "$INTERFACE" in
++	phy0-ap0|phy1-ap0) /etc/init.d/zx279131-smp bridge_profile || : ;;
++esac
+ exit 0

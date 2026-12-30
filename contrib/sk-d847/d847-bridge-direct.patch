@@ -1,0 +1,192 @@
+--- a/drivers/net/ethernet/zte/d847-pp.h
++++ b/drivers/net/ethernet/zte/d847-pp.h
+@@ -221,6 +221,7 @@
+ #ifdef D847_IDM
+ 	struct nf_hook_ops wifi_hooks[2];
+ #ifdef D847_L2_PROBE
++	atomic64_t l2_direct;
+ 	atomic_t l2_armed;
+ 	atomic_t l2_seen;
+ 	atomic_t l2_data;
+@@ -2159,6 +2160,9 @@
+ 		   atomic64_read(&eth->idm_rx_unmapped), READ_ONCE(eth->idm_last),
+ 		   zx_sw_rd(eth, 0x1cc40) & 255, zx_sw_rd(eth, 0x1cc44) & 255,
+ 		   zx_sw_rd(eth, IDM_RX_READY));
++#endif
++#ifdef D847_L2_PROBE
++	seq_printf(m, "bridge_direct: tx=%lld\n", atomic64_read(&offload->l2_direct));
+ #endif
+ 	seq_printf(m, "glb=%08x sacl_rc_full=%08x ", zx_pp_rd(eth, 0), zx_pp_rd(eth, 0x438c));
+ 	seq_printf(m, "enabled: %u hw_cla_active: %u dn_flows: %u local_ip: 0x%08x\n",
+--- a/drivers/net/ethernet/zte/idm-l2-probe.h
++++ b/drivers/net/ethernet/zte/idm-l2-probe.h
+@@ -1,4 +1,10 @@
+ /* SPDX-License-Identifier: GPL-2.0-only */
++bool zx_d847_direct = true;
++module_param_named(d847_direct, zx_d847_direct, bool, 0600);
++
++bool zx_d847_direct_xmit(struct sk_buff *skb, struct net_device *dev,
++			 struct netdev_queue *txq);
++
+ static bool d847_l2_auto;
+ module_param(d847_l2_auto, bool, 0600);
+ static bool d847_l2_download;
+@@ -24,7 +30,14 @@
+ 	return false;
+ }
+ 
+-static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int port)
++static __always_inline bool d847_l2_plain_skb(const struct sk_buff *skb)
++{
++	return !skb_is_nonlinear(skb) && !skb_shared(skb) && !skb_is_gso(skb) &&
++	       !skb_vlan_tag_present(skb) && skb->ip_summed != CHECKSUM_PARTIAL;
++}
++
++static __always_inline bool d847_l2_try(struct zx_eth *g, struct sk_buff *skb,
++				       unsigned int port, bool direct)
+ {
+ 	struct zx_pp_offload *o = g->offload;
+ 	const struct iphdr *ip;
+@@ -37,8 +50,7 @@
+ 	    !READ_ONCE(idm_up) || !skb->skb_iif ||
+ 	    skb->len < ETH_HLEN + sizeof(*ip) + sizeof(*tcp) || skb->len > ETH_FRAME_LEN ||
+ 	    (skb->len < 512 && !READ_ONCE(d847_l2_download)) ||
+-	    skb_is_nonlinear(skb) || skb_shared(skb) || skb_is_gso(skb) ||
+-	    skb_vlan_tag_present(skb) || skb->ip_summed == CHECKSUM_PARTIAL ||
++	    (!direct && !d847_l2_plain_skb(skb)) ||
+ 	    !is_valid_ether_addr(skb->data) ||
+ 	    ((struct ethhdr *)skb->data)->h_proto != htons(ETH_P_IP))
+ 		return false;
+@@ -55,6 +67,9 @@
+ 	    (skb->len < 512 && ntohs(ip->tot_len) != sizeof(*ip) + tcp->doff * 4))
+ 		return false;
+ 	state = atomic_read_acquire(&o->l2_armed);
++	if (direct && (state != 2 || o->l2_down || port != o->l2_lan ||
++		       ip->saddr != o->l2_src || ip->daddr != o->l2_dst))
++		return false;
+ 	if (state == 0) {
+ 		rcu_read_lock();
+ 		in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
+@@ -111,8 +125,47 @@
+ 		return false;
+ 	WRITE_ONCE(o->l2_used, jiffies);
+ 	if (zx279131_idm_xmit(g, skb, 1, 0))
+-		atomic_set(&o->l2_armed, -2);
++		atomic_cmpxchg(&o->l2_armed, 2, -2);
++	else if (direct)
++		atomic64_inc(&o->l2_direct);
+ 	return true;
++}
++
++static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int port)
++{
++	return d847_l2_try(g, skb, port, false);
++}
++
++bool zx_d847_direct_xmit(struct sk_buff *skb, struct net_device *dev,
++			 struct netdev_queue *txq)
++{
++	struct zx_port_priv *priv;
++	struct zx_pp_offload *o;
++	bool consumed = false;
++
++	if (dev->netdev_ops != &zx_netdev_ops || skb->dev != dev || skb->next ||
++	    skb->len < 512 || skb->protocol != htons(ETH_P_IP) || skb->sk || skb_dst(skb) ||
++	    skb->encapsulation || !skb_frags_readable(skb) ||
++	    !d847_l2_plain_skb(skb))
++		return false;
++
++	priv = netdev_priv(dev);
++	o = READ_ONCE(priv->g->offload);
++	if (!o || atomic_read_acquire(&o->l2_armed) != 2 ||
++	    o->l2_down || skb->skb_iif != o->l2_iif || priv->port != o->l2_lan ||
++	    READ_ONCE(priv->g->idm_tx_inflight) >= ZX_IDM_TX_RING_DEPTH - 64 ||
++	    skb_shinfo(skb)->tx_flags || dev_nit_active_rcu(dev) ||
++	    !netif_running(dev) || !netif_carrier_ok(dev))
++		return false;
++
++	HARD_TX_LOCK(dev, txq, smp_processor_id());
++	if (!netif_xmit_frozen_or_stopped(txq) &&
++	    d847_l2_try(priv->g, skb, priv->port, true)) {
++		txq_trans_update(dev, txq);
++		consumed = true;
++	}
++	HARD_TX_UNLOCK(dev, txq);
++	return consumed;
+ }
+ 
+ static struct net_device *d847_l2_path(struct zx_pp_offload *o)
+--- a/net/sched/sch_generic.c
++++ b/net/sched/sch_generic.c
+@@ -33,6 +33,10 @@
+ #include <trace/events/net.h>
+ #include <net/xfrm.h>
+ 
++extern bool zx_d847_direct;
++bool zx_d847_direct_xmit(struct sk_buff *skb, struct net_device *dev,
++			 struct netdev_queue *txq);
++
+ /* Qdisc to use by default */
+ const struct Qdisc_ops *default_qdisc_ops = &pfifo_fast_ops;
+ EXPORT_SYMBOL(default_qdisc_ops);
+@@ -392,6 +396,14 @@
+ 		spin_unlock(root_lock);
+ 
+ 	/* Note that we validate skb (GSO, checksum, ...) outside of locks */
++	if (validate && !IS_ENABLED(CONFIG_XFRM_OFFLOAD) &&
++	    skb && skb->skb_iif && skb->len >= 512 && READ_ONCE(zx_d847_direct) &&
++	    !trace_net_dev_start_xmit_enabled() && !trace_net_dev_xmit_enabled() &&
++	    zx_d847_direct_xmit(skb, dev, txq)) {
++		if (root_lock)
++			spin_lock(root_lock);
++		return true;
++	}
+ 	if (validate)
+ 		skb = validate_xmit_skb_list(skb, dev, &again);
+ 
+--- a/drivers/net/ethernet/zte/idm-engine.h
++++ b/drivers/net/ethernet/zte/idm-engine.h
+@@ -118,9 +118,10 @@
+ 	while (done < budget) {
+ 		u32 avail = zx_sw_rd(eth, IDM_RX_READY) & 0xffffU;
+ 		struct net_device *last_wifi_dev = NULL;
+-		struct sk_buff_head tx_list;
++		struct sk_buff *tx_batch[64];
+ 		struct sk_buff *skb;
+-		u64 batch_pkts = 0, batch_bytes = 0;
++		u64 batch_bytes = 0;
++		u32 batch_pkts = 0;
+ 		u64 batch_drops = 0, batch_unmapped = 0;
+ 		u32 batch, n;
+ 		int last_slot = -1;
+@@ -128,8 +129,7 @@
+ 		if (!avail)
+ 			break;
+ 
+-		batch = min3(avail, (u32)(budget - done), 64U);
+-		__skb_queue_head_init(&tx_list);
++		batch = min3(avail, (u32)(budget - done), (u32)ARRAY_SIZE(tx_batch));
+ 
+ 		rcu_read_lock();
+ 		for (n = 0; n < batch; n++) {
+@@ -229,8 +229,7 @@
+ 			skb->protocol = eth_hdr(skb)->h_proto;
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
+-			__skb_queue_tail(&tx_list, skb);
+-			batch_pkts++;
++			tx_batch[batch_pkts++] = skb;
+ 			batch_bytes += len;
+ 			eth->idm_rx_cons++;
+ 		}
+@@ -242,8 +241,8 @@
+ 		wmb();
+ 		zx_sw_wr(eth, IDM_RX_DOORBELL, batch | (batch << 16));
+ 
+-		while ((skb = __skb_dequeue(&tx_list)) != NULL)
+-			dev_queue_xmit(skb);
++		for (n = 0; n < batch_pkts; n++)
++			dev_queue_xmit(tx_batch[n]);
+ 		rcu_read_unlock();
+ 
+ 		if (batch_pkts) {

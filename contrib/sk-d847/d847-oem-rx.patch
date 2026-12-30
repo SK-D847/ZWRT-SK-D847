@@ -1,0 +1,197 @@
+--- a/drivers/net/ethernet/zte/idm-engine.h
++++ b/drivers/net/ethernet/zte/idm-engine.h
+@@ -118,9 +118,10 @@
+ 	while (done < budget) {
+ 		u32 avail = zx_sw_rd(eth, IDM_RX_READY) & 0xffffU;
+ 		struct net_device *last_wifi_dev = NULL;
+-		struct sk_buff_head tx_list;
++		struct sk_buff *tx_batch[64];
+ 		struct sk_buff *skb;
+-		u64 batch_pkts = 0, batch_bytes = 0;
++		u64 batch_bytes = 0;
++		u32 batch_pkts = 0;
+ 		u64 batch_drops = 0, batch_unmapped = 0;
+ 		u32 batch, n;
+ 		int last_slot = -1;
+@@ -128,8 +129,7 @@
+ 		if (!avail)
+ 			break;
+ 
+-		batch = min3(avail, (u32)(budget - done), 64U);
+-		__skb_queue_head_init(&tx_list);
++		batch = min3(avail, (u32)(budget - done), (u32)ARRAY_SIZE(tx_batch));
+ 
+ 		rcu_read_lock();
+ 		for (n = 0; n < batch; n++) {
+@@ -229,8 +229,7 @@
+ 			skb->protocol = eth_hdr(skb)->h_proto;
+ 			skb->ip_summed = CHECKSUM_UNNECESSARY;
+ 
+-			__skb_queue_tail(&tx_list, skb);
+-			batch_pkts++;
++			tx_batch[batch_pkts++] = skb;
+ 			batch_bytes += len;
+ 			eth->idm_rx_cons++;
+ 		}
+@@ -242,8 +241,8 @@
+ 		wmb();
+ 		zx_sw_wr(eth, IDM_RX_DOORBELL, batch | (batch << 16));
+ 
+-		while ((skb = __skb_dequeue(&tx_list)) != NULL)
+-			dev_queue_xmit(skb);
++		for (n = 0; n < batch_pkts; n++)
++			dev_queue_xmit(tx_batch[n]);
+ 		rcu_read_unlock();
+ 
+ 		if (batch_pkts) {
+--- a/drivers/net/ethernet/zte/d847-pp.h
++++ b/drivers/net/ethernet/zte/d847-pp.h
+@@ -221,6 +221,9 @@
+ #ifdef D847_IDM
+ 	struct nf_hook_ops wifi_hooks[2];
+ #ifdef D847_L2_PROBE
++	atomic64_t l2_early_tx;
++	atomic64_t l2_policy_fallback;
++	unsigned long l2_refresh;
+ 	atomic_t l2_armed;
+ 	atomic_t l2_seen;
+ 	atomic_t l2_data;
+@@ -2159,6 +2162,11 @@
+ 		   atomic64_read(&eth->idm_rx_unmapped), READ_ONCE(eth->idm_last),
+ 		   zx_sw_rd(eth, 0x1cc40) & 255, zx_sw_rd(eth, 0x1cc44) & 255,
+ 		   zx_sw_rd(eth, IDM_RX_READY));
++#endif
++#ifdef D847_L2_PROBE
++	seq_printf(m, "bridge_ingress: tx=%lld policy_fallback=%lld\n",
++		   atomic64_read(&offload->l2_early_tx),
++		   atomic64_read(&offload->l2_policy_fallback));
+ #endif
+ 	seq_printf(m, "glb=%08x sacl_rc_full=%08x ", zx_pp_rd(eth, 0), zx_pp_rd(eth, 0x438c));
+ 	seq_printf(m, "enabled: %u hw_cla_active: %u dn_flows: %u local_ip: 0x%08x\n",
+--- a/drivers/net/ethernet/zte/idm-l2-probe.h
++++ b/drivers/net/ethernet/zte/idm-l2-probe.h
+@@ -24,7 +24,8 @@
+ 	return false;
+ }
+ 
+-static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int port)
++static __always_inline bool d847_l2_try(struct zx_eth *g, struct sk_buff *skb,
++				       unsigned int port, bool early)
+ {
+ 	struct zx_pp_offload *o = g->offload;
+ 	const struct iphdr *ip;
+@@ -55,6 +56,8 @@
+ 	    (skb->len < 512 && ntohs(ip->tot_len) != sizeof(*ip) + tcp->doff * 4))
+ 		return false;
+ 	state = atomic_read_acquire(&o->l2_armed);
++	if (early && (state != 2 || o->l2_down || port != o->l2_lan))
++		return false;
+ 	if (state == 0) {
+ 		rcu_read_lock();
+ 		in = dev_get_by_index_rcu(&init_net, skb->skb_iif);
+@@ -111,8 +114,71 @@
+ 		return false;
+ 	WRITE_ONCE(o->l2_used, jiffies);
+ 	if (zx279131_idm_xmit(g, skb, 1, 0))
+-		atomic_set(&o->l2_armed, -2);
++		atomic_cmpxchg(&o->l2_armed, 2, -2);
++	else if (early)
++		atomic64_inc(&o->l2_early_tx);
+ 	return true;
++}
++
++static bool d847_l2_submit(struct zx_eth *g, struct sk_buff *skb, unsigned int port)
++{
++	return d847_l2_try(g, skb, port, false);
++}
++
++static bool d847_l2_ingress(struct zx_pp_offload *o, struct sk_buff *skb,
++			    struct net_device *ap)
++{
++	struct zx_eth *g = o->eth;
++	struct net_device *br, *lan;
++	const struct nf_hook_entries *hooks;
++	const struct iphdr *ip;
++	unsigned int port;
++
++	if (atomic_read_acquire(&o->l2_armed) != 2 || o->l2_down ||
++	    !ap || skb->dev != ap || ap->ifindex != o->l2_iif ||
++	    skb->skb_iif != o->l2_iif || skb->pkt_type != PACKET_OTHERHOST ||
++	    skb->protocol != htons(ETH_P_IP) || skb->len < 512 - ETH_HLEN ||
++	    skb->len > ETH_DATA_LEN || skb->sk || skb_dst(skb) || skb->encapsulation ||
++	    !skb_mac_header_was_set(skb) || skb_headroom(skb) < ETH_HLEN ||
++	    skb->data - skb_mac_header(skb) != ETH_HLEN ||
++	    skb_is_nonlinear(skb) || skb_shared(skb) || skb_is_gso(skb) ||
++	    skb_vlan_tag_present(skb) || skb->ip_summed == CHECKSUM_PARTIAL ||
++	    !ether_addr_equal(eth_hdr(skb)->h_dest, o->l2_mac) ||
++	    !ether_addr_equal(eth_hdr(skb)->h_source, o->l2_mac + ETH_ALEN))
++		return false;
++	ip = (const struct iphdr *)skb->data;
++	if (ip->saddr != o->l2_src || ip->daddr != o->l2_dst ||
++	    ip->version != 4 || ip->ihl != 5 || ip->protocol != IPPROTO_TCP ||
++	    ip_fast_csum(ip, 5))
++		return false;
++
++	port = o->l2_lan;
++	if (port >= ZX_ETH_PORTS || port >= 4 || !g->ports[port])
++		return false;
++	lan = g->ports[port]->netdev;
++	br = netdev_master_upper_dev_get_rcu(ap);
++	if (!lan || !br || !netif_is_bridge_master(br) || br_vlan_enabled(br) ||
++	    netdev_master_upper_dev_get_rcu(lan) != br ||
++	    !netif_running(lan) || !netif_carrier_ok(lan) ||
++	    br_port_flag_is_set(ap, BR_ISOLATED) || br_port_flag_is_set(lan, BR_ISOLATED))
++		return false;
++	hooks = rcu_dereference(ap->nf_hooks_ingress);
++	if (!hooks || hooks->num_hook_entries != 1 ||
++	    IS_ENABLED(CONFIG_NETFILTER_FAMILY_BRIDGE) ||
++	    rcu_access_pointer(lan->tcx_egress) || rcu_access_pointer(lan->nf_hooks_egress) ||
++	    dev_nit_active_rcu(lan) || skb->len > READ_ONCE(lan->mtu)) {
++		atomic64_inc(&o->l2_policy_fallback);
++		return false;
++	}
++	if (time_after_eq(jiffies, READ_ONCE(o->l2_refresh) + HZ)) {
++		WRITE_ONCE(o->l2_refresh, jiffies);
++		return false;
++	}
++	skb_push(skb, ETH_HLEN);
++	if (d847_l2_try(g, skb, port, true))
++		return true;
++	skb_pull(skb, ETH_HLEN);
++	return false;
+ }
+ 
+ static struct net_device *d847_l2_path(struct zx_pp_offload *o)
+@@ -257,6 +323,7 @@
+ 	zx_pp_sync_cla_mode_locked(o);
+ 	o->l2_used = jiffies;
+ 	o->l2_down = down;
++	o->l2_refresh = jiffies;
+ 	o->l2_rx_errors = atomic64_read(&g->idm_rx_drops) + atomic64_read(&g->idm_rx_unmapped);
+ 	o->l2_tx = zx_pp_rd(g, 0x20070);
+ 	o->l2_sent = atomic64_read(down ? &g->idm_rx_pkts : &g->idm_tx_pkts);
+--- a/drivers/net/ethernet/zte/idm-ingress.h
++++ b/drivers/net/ethernet/zte/idm-ingress.h
+@@ -3,6 +3,11 @@
+ {
+ 	return jhash_3words(ifindex, proto, ((u32)ntohs(sp) << 16) | ntohs(dp), 0);
+ }
++
++static bool d847_oem_rx;
++module_param(d847_oem_rx, bool, 0600);
++static bool d847_l2_ingress(struct zx_pp_offload *o, struct sk_buff *skb,
++			    struct net_device *ap);
+ 
+ static unsigned int zx_idm_ingress(void *priv, struct sk_buff *skb,
+ 				   const struct nf_hook_state *state)
+@@ -15,6 +20,10 @@
+ 	__be16 sp, dp;
+ 	u8 proto;
+ 	u32 key;
++
++	if (READ_ONCE(d847_oem_rx) &&
++	    d847_l2_ingress(o, skb, state->in))
++		return NF_STOLEN;
+ 
+ 	if (!READ_ONCE(idm_up) || !atomic_read(&o->up_wifi_flows) ||
+ 	    !READ_ONCE(o->eth->idm_ready) ||

@@ -361,9 +361,9 @@ static int zx_idm_init(struct platform_device *pdev, struct zx_eth *eth)
 	}
 
 	zx_sw_wr(eth, IDM_INT_MASK, 0xffU);
-	zx_sw_wr(eth, IDM_CFG18, 0x80U);
-	zx_sw_wr(eth, IDM_TIMEOUT, 20000U);
-	zx_sw_wr(eth, IDM_CFG10, 0x20U);
+	zx_sw_wr(eth, IDM_CFG18, ZX_IDM_CFG18_VALUE);
+	zx_sw_wr(eth, IDM_TIMEOUT, ZX_IDM_TIMEOUT_VALUE);
+	zx_sw_wr(eth, IDM_CFG10, ZX_IDM_CFG10_VALUE);
 
 	v = zx_sw_rd(eth, IDM_CTRL);
 	zx_sw_wr(eth, IDM_CTRL, (v & 0xfff0ffffU) | 0x000f0000U);

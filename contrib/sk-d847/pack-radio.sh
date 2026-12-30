@@ -40,6 +40,12 @@ if [ "${D847_L2_PROBE:-0}" = 1 ] && [ "${D847_RX_BATCH:-0}" = 1 ] && [ "${D847_R
   ln -sfn ../init.d/d847-bridge-accel radio-root/etc/rc.d/S99d847-bridge-accel
 fi
 bash /out/install-d847-mesh.sh "$PWD/radio-root"
+case "${D847_BRIDGE_PROFILE:-stock}" in
+  split)
+    test "${D847_RESCUE:-0}" != 1
+    patch -f --no-backup-if-mismatch -F0 -d radio-root -p1 < /out/d847-bridge-split.patch
+    ;;
+esac
 panel=/zwrt/package/zx279131/d847-panel
 mkdir -p panel-keys radio-root/lib/modules/7.3.10 full-wpad
 cp "$panel"/src/{Makefile,d847_keys.c} panel-keys/
@@ -142,6 +148,10 @@ if [ "${D847_RX_BATCH:-0}" = 1 ]; then out="${out%.itb}-rx-batch.itb"; fi
 if [ "${D847_TX_FAST:-0}" = 1 ]; then out="${out%.itb}-tx-fast.itb"; fi
 if [ "${D847_L2_PROBE:-0}" = 1 ]; then out="${out%.itb}-l2-mtu-auto.itb"; fi
 if [ "${D847_RESCUE:-0}" = 1 ]; then out=sk-d847-184-rescue.itb; fi
+if [ "${D847_OEM_IDM:-0}" = 1 ]; then out="${out%.itb}-oem-idm.itb"; fi
+case "${D847_BRIDGE_PROFILE:-stock}" in
+  split|direct|oem-rx) out="${out%.itb}-${D847_BRIDGE_PROFILE}.itb" ;;
+esac
 mkimage -f radio64.its "$out"
 if [ "${D847_EXPAND:-0}" = 1 ]; then test "$(stat -c%s "$out")" -le 25165344; fi
 test "$(fdtget -tx "$out" /images/kernel-1 load)" = "0 80200000"
